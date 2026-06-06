@@ -1,0 +1,428 @@
+-- ============================================
+-- MENU FLUTUANTE | ESP + AIMBOT
+-- Script Local Roblox
+-- ============================================
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Camera = workspace.CurrentCamera
+
+local LocalPlayer = Players.LocalPlayer
+local Mouse = LocalPlayer:GetMouse()
+
+-- ============================================
+-- CONFIGURAÇÕES
+-- ============================================
+local Config = {
+    Aimbot = {
+        Enabled = false,
+        Smoothness = 0.15,  -- 0.05 = rápido, 0.3 = suave
+        FOV = 150,          -- raio em pixels para travar
+    },
+    ESP = {
+        Enabled = false,
+        BoxColor_Visible   = Color3.fromRGB(0, 255, 0),   -- verde
+        BoxColor_Hidden    = Color3.fromRGB(255, 0, 0),    -- vermelho
+        TextColor          = Color3.fromRGB(255, 255, 255),
+        Thickness          = 2,
+    }
+}
+
+-- ============================================
+-- SISTEMA DE DETECÇÃO DE EQUIPE / ALIADOS
+-- Detecta aliados pelo spawn (Team ou proximidade inicial)
+-- ============================================
+local Allies = {}  -- tabela de jogadores aliados
+
+local function UpdateAllies()
+    Allies = {}
+    -- Método 1: Times oficiais do Roblox
+    if LocalPlayer.Team then
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer and p.Team == LocalPlayer.Team then
+                Allies[p] = true
+            end
+        end
+    else
+        -- Método 2: Proximidade de spawn (fallback para jogos sem Team)
+        -- Considera aliados os N jogadores mais próximos no spawn
+        local spawnPlayers = {}
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer and p.Character then
+                local root = p.Character:FindFirstChild("HumanoidRootPart")
+                local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                if root and myRoot then
+                    local dist = (root.Position - myRoot.Position).Magnitude
+                    table.insert(spawnPlayers, {Player = p, Dist = dist})
+                end
+            end
+        end
+        table.sort(spawnPlayers, function(a, b) return a.Dist < b.Dist end)
+        -- Marca os 4 mais próximos no início como aliados
+        for i = 1, math.min(4, #spawnPlayers) do
+            Allies[spawnPlayers[i].Player] = true
+        end
+    end
+end
+
+local function IsEnemy(player)
+    if player == LocalPlayer then return false end
+    if Allies[player] then return false end
+    return true
+end
+
+-- Atualiza aliados quando o round inicia (respawn detectado)
+Players.PlayerAdded:Connect(UpdateAllies)
+LocalPlayer.CharacterAdded:Connect(function()
+    task.wait(1)  -- aguarda spawn estabilizar
+    UpdateAllies()
+end)
+
+-- ============================================
+-- ESP — CAIXAS 2D
+-- ============================================
+local ESPObjects = {}
+
+local function GetBoundingBox(character)
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if not hrp or not humanoid or humanoid.Health <= 0 then return nil end
+
+    local rootPos = hrp.Position
+    -- Tamanho aproximado do personagem
+    local top    = rootPos + Vector3.new(0, 3.5, 0)
+    local bottom = rootPos - Vector3.new(0, 2.5, 0)
+
+    local topScreen, topVisible    = Camera:WorldToViewportPoint(top)
+    local botScreen, botVisible    = Camera:WorldToViewportPoint(bottom)
+
+    if not topVisible and not botVisible then
+        return nil, false  -- completamente fora da tela
+    end
+
+    local height = math.abs(topScreen.Y - botScreen.Y)
+    local width  = height * 0.6
+    local x = topScreen.X - width / 2
+    local y = topScreen.Y
+
+    return {x = x, y = y, w = width, h = height}, topVisible or botVisible
+end
+
+local function IsVisible(character)
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+    local origin = Camera.CFrame.Position
+    local direction = (hrp.Position - origin)
+    local params = RaycastParams.new()
+    params.FilterDescendantsInstances = {LocalPlayer.Character, character}
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local result = workspace:Raycast(origin, direction, params)
+    return result == nil  -- sem obstáculo = visível
+end
+
+local function CreateESPBox(player)
+    if ESPObjects[player] then return end
+    local gui = Drawing and {} or nil  -- usa Drawing API se disponível
+
+    -- Usa ScreenGui como fallback universal
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "ESP_" .. player.Name
+    screenGui.ResetOnSpawn = false
+    screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    screenGui.Parent = game:GetService("CoreGui")
+
+    -- 4 linhas formando a caixa
+    local lines = {}
+    for i = 1, 4 do
+        local f = Instance.new("Frame")
+        f.BackgroundColor3 = Config.ESP.BoxColor_Visible
+        f.BorderSizePixel = 0
+        f.Parent = screenGui
+        lines[i] = f
+    end
+
+    -- Label de nome/HP
+    local label = Instance.new("TextLabel")
+    label.BackgroundTransparency = 1
+    label.TextColor3 = Config.ESP.TextColor
+    label.TextSize = 12
+    label.Font = Enum.Font.GothamBold
+    label.Text = player.Name
+    label.Parent = screenGui
+
+    ESPObjects[player] = {Gui = screenGui, Lines = lines, Label = label}
+end
+
+local function RemoveESPBox(player)
+    if ESPObjects[player] then
+        ESPObjects[player].Gui:Destroy()
+        ESPObjects[player] = nil
+    end
+end
+
+local function UpdateESPBox(player)
+    local obj = ESPObjects[player]
+    if not obj then return end
+
+    local character = player.Character
+    if not character then
+        for _, line in ipairs(obj.Lines) do line.Visible = false end
+        obj.Label.Visible = false
+        return
+    end
+
+    local box, onScreen = GetBoundingBox(character)
+    if not box or not onScreen then
+        for _, line in ipairs(obj.Lines) do line.Visible = false end
+        obj.Label.Visible = false
+        return
+    end
+
+    local visible = IsVisible(character)
+    local color = visible and Config.ESP.BoxColor_Visible or Config.ESP.BoxColor_Hidden
+    local t = Config.ESP.Thickness
+
+    -- Top
+    obj.Lines[1].Position  = UDim2.new(0, box.x, 0, box.y)
+    obj.Lines[1].Size      = UDim2.new(0, box.w, 0, t)
+    obj.Lines[1].BackgroundColor3 = color
+    obj.Lines[1].Visible   = true
+
+    -- Bottom
+    obj.Lines[2].Position  = UDim2.new(0, box.x, 0, box.y + box.h)
+    obj.Lines[2].Size      = UDim2.new(0, box.w, 0, t)
+    obj.Lines[2].BackgroundColor3 = color
+    obj.Lines[2].Visible   = true
+
+    -- Left
+    obj.Lines[3].Position  = UDim2.new(0, box.x, 0, box.y)
+    obj.Lines[3].Size      = UDim2.new(0, t, 0, box.h)
+    obj.Lines[3].BackgroundColor3 = color
+    obj.Lines[3].Visible   = true
+
+    -- Right
+    obj.Lines[4].Position  = UDim2.new(0, box.x + box.w, 0, box.y)
+    obj.Lines[4].Size      = UDim2.new(0, t, 0, box.h)
+    obj.Lines[4].BackgroundColor3 = color
+    obj.Lines[4].Visible   = true
+
+    -- Label
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local hp = humanoid and math.floor(humanoid.Health) or 0
+    obj.Label.Text = player.Name .. "  HP:" .. hp
+    obj.Label.Position = UDim2.new(0, box.x, 0, box.y - 16)
+    obj.Label.Size     = UDim2.new(0, box.w, 0, 14)
+    obj.Label.Visible  = true
+end
+
+-- ============================================
+-- AIMBOT
+-- ============================================
+local function GetClosestEnemyHead()
+    local closest = nil
+    local closestDist = Config.Aimbot.FOV
+    local center = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if IsEnemy(player) and player.Character then
+            local head = player.Character:FindFirstChild("Head")
+            local humanoid = player.Character:FindFirstChildOfClass("Humanoid")
+            if head and humanoid and humanoid.Health > 0 then
+                local screenPos, visible = Camera:WorldToViewportPoint(head.Position)
+                if visible then
+                    local dist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+                    if dist < closestDist then
+                        closestDist = dist
+                        closest = head
+                    end
+                end
+            end
+        end
+    end
+    return closest
+end
+
+-- ============================================
+-- MENU FLUTUANTE
+-- ============================================
+local MenuGui = Instance.new("ScreenGui")
+MenuGui.Name = "FloatingMenu"
+MenuGui.ResetOnSpawn = false
+MenuGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+MenuGui.Parent = game:GetService("CoreGui")
+
+-- Painel principal
+local Panel = Instance.new("Frame")
+Panel.Size = UDim2.new(0, 220, 0, 180)
+Panel.Position = UDim2.new(0, 20, 0.5, -90)
+Panel.BackgroundColor3 = Color3.fromRGB(20, 20, 30)
+Panel.BorderSizePixel = 0
+Panel.Active = true
+Panel.Draggable = true
+Panel.Parent = MenuGui
+
+local Corner = Instance.new("UICorner")
+Corner.CornerRadius = UDim.new(0, 10)
+Corner.Parent = Panel
+
+-- Barra de título (drag)
+local TitleBar = Instance.new("Frame")
+TitleBar.Size = UDim2.new(1, 0, 0, 36)
+TitleBar.BackgroundColor3 = Color3.fromRGB(10, 10, 20)
+TitleBar.BorderSizePixel = 0
+TitleBar.Parent = Panel
+
+local TitleCorner = Instance.new("UICorner")
+TitleCorner.CornerRadius = UDim.new(0, 10)
+TitleCorner.Parent = TitleBar
+
+local TitleLabel = Instance.new("TextLabel")
+TitleLabel.Size = UDim2.new(1, 0, 1, 0)
+TitleLabel.BackgroundTransparency = 1
+TitleLabel.Text = "⚔  MENU"
+TitleLabel.TextColor3 = Color3.fromRGB(220, 220, 255)
+TitleLabel.TextSize = 15
+TitleLabel.Font = Enum.Font.GothamBold
+TitleLabel.Parent = TitleBar
+
+-- Função para criar toggle
+local function CreateToggle(name, yPos, callback)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -20, 0, 38)
+    btn.Position = UDim2.new(0, 10, 0, yPos)
+    btn.BackgroundColor3 = Color3.fromRGB(35, 35, 55)
+    btn.BorderSizePixel = 0
+    btn.Text = ""
+    btn.Parent = Panel
+
+    local btnCorner = Instance.new("UICorner")
+    btnCorner.CornerRadius = UDim.new(0, 8)
+    btnCorner.Parent = btn
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, -50, 1, 0)
+    label.Position = UDim2.new(0, 12, 0, 0)
+    label.BackgroundTransparency = 1
+    label.Text = name
+    label.TextColor3 = Color3.fromRGB(210, 210, 210)
+    label.TextSize = 13
+    label.Font = Enum.Font.Gotham
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Parent = btn
+
+    -- Indicador ON/OFF
+    local indicator = Instance.new("Frame")
+    indicator.Size = UDim2.new(0, 36, 0, 18)
+    indicator.Position = UDim2.new(1, -46, 0.5, -9)
+    indicator.BackgroundColor3 = Color3.fromRGB(80, 80, 100)
+    indicator.BorderSizePixel = 0
+    indicator.Parent = btn
+
+    local indCorner = Instance.new("UICorner")
+    indCorner.CornerRadius = UDim.new(1, 0)
+    indCorner.Parent = indicator
+
+    local dot = Instance.new("Frame")
+    dot.Size = UDim2.new(0, 14, 0, 14)
+    dot.Position = UDim2.new(0, 2, 0.5, -7)
+    dot.BackgroundColor3 = Color3.fromRGB(200, 200, 200)
+    dot.BorderSizePixel = 0
+    dot.Parent = indicator
+
+    local dotCorner = Instance.new("UICorner")
+    dotCorner.CornerRadius = UDim.new(1, 0)
+    dotCorner.Parent = dot
+
+    local state = false
+
+    btn.MouseButton1Click:Connect(function()
+        state = not state
+        if state then
+            indicator.BackgroundColor3 = Color3.fromRGB(80, 200, 120)
+            dot.Position = UDim2.new(1, -16, 0.5, -7)
+            dot.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+        else
+            indicator.BackgroundColor3 = Color3.fromRGB(80, 80, 100)
+            dot.Position = UDim2.new(0, 2, 0.5, -7)
+            dot.BackgroundColor3 = Color3.fromRGB(200, 200, 200)
+        end
+        callback(state)
+    end)
+
+    return btn
+end
+
+-- Toggles
+CreateToggle("🎯  Aimbot", 46, function(on)
+    Config.Aimbot.Enabled = on
+end)
+
+CreateToggle("📦  ESP Boxes", 96, function(on)
+    Config.ESP.Enabled = on
+    if not on then
+        for _, p in pairs(Players:GetPlayers()) do
+            RemoveESPBox(p)
+        end
+    end
+end)
+
+-- Status de aliados
+local allyLabel = Instance.new("TextLabel")
+allyLabel.Size = UDim2.new(1, -20, 0, 20)
+allyLabel.Position = UDim2.new(0, 10, 0, 148)
+allyLabel.BackgroundTransparency = 1
+allyLabel.Text = "Aliados: calculando..."
+allyLabel.TextColor3 = Color3.fromRGB(150, 150, 180)
+allyLabel.TextSize = 11
+allyLabel.Font = Enum.Font.Gotham
+allyLabel.TextXAlignment = Enum.TextXAlignment.Left
+allyLabel.Parent = Panel
+
+-- ============================================
+-- LOOP PRINCIPAL
+-- ============================================
+RunService.RenderStepped:Connect(function()
+
+    -- Atualiza contador de aliados no menu
+    local allyCount = 0
+    for _ in pairs(Allies) do allyCount = allyCount + 1 end
+    allyLabel.Text = "Aliados: " .. allyCount .. " | Inimigos: " .. (#Players:GetPlayers() - 1 - allyCount)
+
+    -- ESP
+    if Config.ESP.Enabled then
+        for _, player in ipairs(Players:GetPlayers()) do
+            if IsEnemy(player) then
+                if player.Character then
+                    CreateESPBox(player)
+                    UpdateESPBox(player)
+                else
+                    RemoveESPBox(player)
+                end
+            end
+        end
+    end
+
+    -- Aimbot (mantém seguindo com suavidade)
+    if Config.Aimbot.Enabled then
+        local head = GetClosestEnemyHead()
+        if head then
+            local targetPos = head.Position
+            local currentCF = Camera.CFrame
+            local targetCF = CFrame.new(currentCF.Position, targetPos)
+            Camera.CFrame = currentCF:Lerp(targetCF, Config.Aimbot.Smoothness)
+        end
+    end
+end)
+
+-- Limpa ESP quando jogador sai
+Players.PlayerRemoving:Connect(function(player)
+    RemoveESPBox(player)
+    Allies[player] = nil
+end)
+
+-- Inicializa aliados no load
+task.wait(2)
+UpdateAllies()
+
+print("✅ Script carregado! Menu ativo.")
